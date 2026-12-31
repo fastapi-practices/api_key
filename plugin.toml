@@ -2,7 +2,7 @@
 summary = 'API Key'
 version = '0.1.0'
 fba_version = ">=2.0.0,<3.0.0"
-description = '用户自定义 API Key 管理，支持生成、管理和使用 API Key 进行接口认证'
+description = 'API Key 认证与管理，支持接口和内部 MCP 工具白名单、使用日志与调用统计'
 author = 'wu-clan'
 tags = ['auth']
 

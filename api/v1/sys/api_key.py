@@ -10,6 +10,8 @@ from backend.common.security.permission import RequestPermission
 from backend.common.security.rbac import DependsRBAC
 from backend.database.db import CurrentSession, CurrentSessionTransaction
 from backend.plugin.api_key.schema.api_key import (
+    ApiKeyLogQueryParam,
+    ApiKeyQueryParam,
     CreateApiKeyDetail,
     CreateApiKeyParam,
     DeleteApiKeyParam,
@@ -34,22 +36,19 @@ async def get_api_key_scope_options(request: Request) -> ResponseSchemaModel[Get
     summary='分页获取 API Key 使用日志',
     dependencies=[DependsJwtAuth, DependsPagination],
 )
-async def get_api_key_logs(
+async def get_api_key_logs_paginated(
     db: CurrentSession,
     request: Request,
-    api_key_id: Annotated[int | None, Query(description='API Key ID')] = None,
-    category: Annotated[str | None, Query(description='调用类别 api/internal_mcp')] = None,
-    status: Annotated[int | None, Query(description='调用结果 0失败/拦截 1成功')] = None,
-    keyword: Annotated[str | None, Query(description='名称/路径/工具名关键字')] = None,
+    query: Annotated[ApiKeyLogQueryParam, Query()],
 ) -> ResponseSchemaModel[PageData[GetApiKeyLogDetail]]:
     data = await api_key_service.get_logs(
         db=db,
         user_id=request.user.id,
         is_superuser=request.user.is_superuser,
-        api_key_id=api_key_id,
-        category=category,
-        status=status,
-        keyword=keyword,
+        api_key_id=query.api_key_id,
+        category=query.category,
+        status=query.status,
+        keyword=query.keyword,
     )
     return response_base.success(data=data)
 
@@ -73,11 +72,10 @@ async def get_api_key(
 async def get_api_keys_paginated(
     db: CurrentSession,
     request: Request,
-    name: Annotated[str | None, Query(description='API Key 名称')] = None,
-    status: Annotated[int | None, Query(description='状态')] = None,
+    query: Annotated[ApiKeyQueryParam, Query()],
 ) -> ResponseSchemaModel[PageData[GetApiKeyDetail]]:
     data = await api_key_service.get_list(
-        db=db, user_id=request.user.id, is_superuser=request.user.is_superuser, name=name, status=status
+        db=db, user_id=request.user.id, is_superuser=request.user.is_superuser, name=query.name, status=query.status
     )
     return response_base.success(data=data)
 

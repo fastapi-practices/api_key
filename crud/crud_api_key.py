@@ -1,7 +1,13 @@
-from sqlalchemy import Select
+from itertools import batched
+from typing import Any
+
+import sqlalchemy as sa
+
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy_crud_plus import CRUDPlus
 
+from backend.app.admin.model import User
+from backend.common.enums import StatusType
 from backend.plugin.api_key.model import ApiKey
 from backend.plugin.api_key.schema.api_key import CreateApiKeyParam, UpdateApiKeyParam
 from backend.utils.timezone import timezone
@@ -10,119 +16,74 @@ from backend.utils.timezone import timezone
 class CRUDApiKey(CRUDPlus[ApiKey]):
     """API Key 数据库操作类"""
 
-    async def get(self, db: AsyncSession, pk: int) -> ApiKey | None:
-        """
-        获取 API Key
+    async def get(self, db: AsyncSession, pk: int, user_id: int | None) -> ApiKey | None:
+        """按可见范围获取 API Key"""
+        filters = {} if user_id is None else {'user_id': user_id}
+        return await self.select_model(db, pk, deleted=0, **filters)
 
-        :param db: 数据库会话
-        :param pk: API Key ID
-        :return:
-        """
-        return await self.select_model(db, pk, deleted=0)
+    async def get_by_key_hash(self, db: AsyncSession, key_hash: str) -> ApiKey | None:
+        """用 EXISTS 同步校验归属用户状态，避免缓存中的用户已被停用或删除"""
+        owner = sa.exists().where(User.id == self.model.user_id, User.deleted == 0, User.status == StatusType.enable)
+        return await self.select_model_by_column(db, owner, key_hash=key_hash, deleted=0)
 
-    async def get_by_user_id(self, db: AsyncSession, user_id: int, pk: int) -> ApiKey | None:
-        """
-        通过用户 ID 获取 API Key
-
-        :param db: 数据库会话
-        :param user_id: 用户 ID
-        :param pk: API Key ID
-        :return:
-        """
-        return await self.select_model(db, pk, user_id=user_id, deleted=0)
-
-    async def get_by_key(self, db: AsyncSession, key: str) -> ApiKey | None:
-        """
-        通过 key 获取 API Key
-
-        :param db: 数据库会话
-        :param key: API Key
-        :return:
-        """
-        return await self.select_model_by_column(db, key=key, deleted=0)
-
-    async def get_select(self, user_id: int | None, is_superuser: bool, name: str | None, status: int | None) -> Select:  # noqa: FBT001
-        """
-        获取 API Key 列表查询表达式
-
-        :param user_id: 用户 ID
-        :param is_superuser: 用户超级管理员权限
-        :param name: API Key 名称
-        :param status: 状态
-        :return:
-        """
-        filters = {'deleted': 0}
-
-        if not is_superuser:
+    async def get_select(self, user_id: int | None, name: str | None, status: int | None) -> sa.Select:
+        """获取 API Key 列表查询表达式"""
+        filters: dict[str, Any] = {'deleted': 0}
+        if user_id is not None:
             filters['user_id'] = user_id
-        if name is not None:
+        if name:
             filters['name__like'] = f'%{name}%'
         if status is not None:
             filters['status'] = status
-
         return await self.select_order('id', 'desc', **filters)
 
-    async def create(self, db: AsyncSession, user_id: int, key: str, obj: CreateApiKeyParam) -> ApiKey:
-        """
-        创建 API Key
+    async def create(self, db: AsyncSession, user_id: int, key_hash: str, key: str, obj: CreateApiKeyParam) -> ApiKey:
+        """只保存摘要和脱敏展示值"""
+        return await self.create_model(db, obj, user_id=user_id, key_hash=key_hash, key=key, flush=True)
 
-        :param db: 数据库会话
-        :param user_id: 用户 ID
-        :param key: API Key
-        :param obj: 创建 API Key 参数
-        :return:
-        """
-        dict_obj = obj.model_dump()
-        dict_obj['user_id'] = user_id
-        dict_obj['key'] = key
+    async def update(self, db: AsyncSession, pk: int, user_id: int | None, obj: UpdateApiKeyParam) -> int:
+        """更新 API Key"""
+        filters = {} if user_id is None else {'user_id': user_id}
+        return await self.update_model_by_column(db, obj, allow_multiple=True, id=pk, deleted=0, **filters)
 
-        new_api_key = self.model(**dict_obj)
-        db.add(new_api_key)
-        await db.flush()
+    async def toggle_status(self, db: AsyncSession, pk: int, user_id: int | None) -> int:
+        """原子切换 API Key 状态"""
+        filters = {} if user_id is None else {'user_id': user_id}
+        return await self.update_model_by_column(
+            db, {'status': 1 - self.model.status}, allow_multiple=True, id=pk, deleted=0, **filters
+        )
 
-        return new_api_key
-
-    async def update(self, db: AsyncSession, pk: int, obj: UpdateApiKeyParam) -> int:
-        """
-        更新 API Key
-
-        :param db: 数据库会话
-        :param pk: API Key ID
-        :param obj: 更新 API Key 参数
-        :return:
-        """
-        return await self.update_model_by_column(db, obj.model_dump(exclude_unset=True), id=pk, deleted=0)
-
-    async def set_status(self, db: AsyncSession, pk: int, status: int) -> int:
-        """
-        设置 API Key 状态
-
-        :param db: 数据库会话
-        :param pk: API Key ID
-        :param status: 状态
-        :return:
-        """
-        return await self.update_model_by_column(db, {'status': status}, id=pk, deleted=0)
-
-    async def delete(self, db: AsyncSession, pks: list[int]) -> int:
-        """
-        批量删除 API Key
-
-        :param db: 数据库会话
-        :param pks: API Key ID 列表
-        :return:
-        """
-        return await self.delete_model_by_column(
+    async def record_usage(self, db: AsyncSession, pk: int) -> int:
+        """原子累计使用次数并更新最近使用时间"""
+        return await self.update_model_by_column(
             db,
+            {'last_used_time': timezone.now(), 'call_count': self.model.call_count + 1},
             allow_multiple=True,
-            logical_deletion=True,
-            deleted_flag_column='deleted',
-            deleted_flag_value=self.model.id,
-            deleted_at_column='deleted_time',
-            deleted_at_factory=timezone.now(),
-            id__in=pks,
+            id=pk,
             deleted=0,
         )
 
+    async def delete(self, db: AsyncSession, pks: list[int], user_id: int | None) -> int:
+        """批量逻辑删除可见的 API Key"""
+        if not pks:
+            return 0
+        filters = {} if user_id is None else {'user_id': user_id}
+        deleted_time = timezone.now()
+        count = 0
+        for batch in batched(pks, 100):
+            count += await self.delete_model_by_column(
+                db,
+                allow_multiple=True,
+                logical_deletion=True,
+                deleted_flag_column='deleted',
+                deleted_flag_value=self.model.id,
+                deleted_at_column='deleted_time',
+                deleted_at_factory=deleted_time,
+                id__in=list(batch),
+                deleted=0,
+                **filters,
+            )
+        return count
 
-api_key_dao: CRUDApiKey = CRUDApiKey(ApiKey)
+
+api_key_dao = CRUDApiKey(ApiKey)
