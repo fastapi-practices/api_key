@@ -8,7 +8,9 @@ from backend.common.schema import SchemaBase
 from backend.core.conf import settings
 from backend.utils.timezone import timezone
 
-# 关联 ID 与 SchemaBase 的主键保持相同的序列化方式
+ApiKeyCategory = Literal['api', 'internal_mcp']
+
+# 雪花 ID 在 JSON 中以字符串返回，避免前端丢失整数精度
 if PrimaryKeyType.snowflake == settings.DATABASE_PK_MODE:
     RelatedId = Annotated[int, PlainSerializer(str, return_type=str, when_used='json')]
 else:
@@ -35,21 +37,41 @@ class ApiScopeRule(SchemaBase):
     """API 接口权限规则"""
 
     method: str = Field(description='HTTP 方法（* 表示全部方法）')
-    path: str = Field(pattern=r'^/[^?#]*$', description='路径模板（支持 {param} 单段参数与末尾 /** 通配）')
+    path: str = Field(description='路径模板（支持 {param} 单段参数与末尾 /** 通配）')
+
+    @field_validator('path')
+    @classmethod
+    def validate_path(cls, value: str) -> str:
+        """
+        校验 API 接口的授权路径
+
+        :param value: 接口路径模板
+        :return:
+        """
+        if not value.startswith('/') or '?' in value or '#' in value:
+            raise ValueError('接口路径必须以 / 开头且不能包含查询参数或片段')
+        return value
 
 
 class McpScopeRule(SchemaBase):
     """MCP 权限范围规则"""
 
-    target: str = Field(pattern=r'^/[^/?#]+(?:/[^/?#]+)*/?$', description='MCP 服务路径')
+    target: str = Field(description='MCP 服务路径')
     all_tools: bool = Field(False, description='是否允许全部工具')
     tools: list[str] = Field(default_factory=list, description='允许的工具名列表')
 
     @field_validator('target')
     @classmethod
     def normalize_target(cls, value: str) -> str:
-        """统一挂载路径格式"""
-        return value.rstrip('/')
+        """
+        校验 MCP 服务路径并移除末尾的斜杠
+
+        :param value: MCP 服务路径
+        :return:
+        """
+        if not value.startswith('/') or value == '/' or '//' in value or '?' in value or '#' in value:
+            raise ValueError('MCP 服务路径必须以 / 开头且不能包含空路径段、查询参数或片段')
+        return value.removesuffix('/')
 
 
 class ApiKeySchemaBase(SchemaBase):
@@ -66,7 +88,12 @@ class ApiKeySchemaBase(SchemaBase):
     @field_validator('expire_time')
     @classmethod
     def normalize_expire_time(cls, value: datetime | None) -> datetime | None:
-        """按项目时区解析管理页面提交的本地时间"""
+        """
+        为不含时区的过期时间设置项目时区
+
+        :param value: API Key 过期时间
+        :return:
+        """
         if value is not None and value.tzinfo is None:
             return value.replace(tzinfo=timezone.tz_info)
         return value
@@ -101,18 +128,18 @@ class GetApiKeyDetail(ApiKeySchemaBase):
 
 
 class CreateApiKeyDetail(GetApiKeyDetail):
-    """创建 API Key 详情"""
+    """API Key 创建结果，仅在创建时返回完整密钥"""
 
     key: str = Field(description='完整 API Key，仅在创建时显示一次')
 
 
 class CreateApiKeyLogParam(SchemaBase):
-    """记录 API Key 使用情况"""
+    """创建 API Key 使用日志参数"""
 
     api_key_id: RelatedId = Field(description='API Key ID')
     key_name: str = Field(description='API Key 名称快照')
     user_id: RelatedId = Field(description='归属用户 ID')
-    category: Literal['api', 'internal_mcp'] = Field(description='调用类别')
+    category: ApiKeyCategory = Field(description='调用类别')
     method: str = Field(description='HTTP 方法')
     path: str = Field(description='请求路径')
     tool_name: str | None = Field(description='MCP 工具名')
@@ -134,7 +161,7 @@ class GetApiKeyLogDetail(CreateApiKeyLogParam):
 
 
 class ApiEndpointOption(SchemaBase):
-    """可选 API 端点"""
+    """可授权的 API 接口"""
 
     method: str = Field(description='HTTP 方法')
     path: str = Field(description='路径模板')

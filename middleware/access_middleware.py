@@ -1,24 +1,13 @@
 from time import perf_counter
 from typing import TYPE_CHECKING
 
-from fastapi.routing import iter_route_contexts
 from starlette.requests import Request
 from starlette.routing import Match, get_route_path
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from backend.common.context import ctx
-from backend.common.dataclasses import RequestException
-from backend.common.enums import RequestExceptionKind
 from backend.common.exception import errors
-from backend.common.response.response_schema import MsgSpecJSONResponse
-from backend.plugin.api_key.service.access_service import record_api_key_usage
-from backend.plugin.api_key.utils.scope import (
-    CATEGORY_API,
-    CATEGORY_INTERNAL_MCP,
-    check_scope,
-    extract_tool_names,
-    iter_mcp_routes,
-)
+from backend.plugin.api_key.service.access_service import check_scope, record_api_key_usage
+from backend.plugin.api_key.utils.scope import extract_tool_names, iter_mcp_routes
 
 if TYPE_CHECKING:
     from backend.plugin.api_key.model import ApiKey
@@ -27,7 +16,12 @@ _MAX_MCP_BODY_SIZE = 8 * 1024 * 1024
 
 
 async def _read_mcp_request(request: Request) -> tuple[list[str], Receive]:
-    """限制 JSON-RPC 请求大小，解析成功后向下游重放一次原始请求体"""
+    """
+    读取 MCP 请求体并提取工具名称
+
+    :param request: FastAPI 请求对象
+    :return:
+    """
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > _MAX_MCP_BODY_SIZE:
@@ -40,6 +34,7 @@ async def _read_mcp_request(request: Request) -> tuple[list[str], Receive]:
         raise errors.RequestError(msg='MCP 请求格式无效') from exc
 
     async def replay_receive() -> Message:
+        """首次读取时返回已缓存的请求体，后续消息由原接收函数处理"""
         nonlocal body
         if body:
             chunk = bytes(body)
@@ -50,21 +45,27 @@ async def _read_mcp_request(request: Request) -> tuple[list[str], Receive]:
     return names, replay_receive
 
 
-def _resolve_api_template(request: Request, path: str) -> str | None:
-    """按路由注册顺序解析实际接口模板，包括嵌套的 FastAPI 路由"""
-    for route in iter_route_contexts(request.app.routes):
-        if request.method in (getattr(route, 'methods', None) or ()) and route.path_regex.match(path):
-            return route.path_format
-    return None
-
-
 class ApiKeyAccessMiddleware:
-    """使用已认证的 API Key 检查范围并记录调用，不缓冲响应流"""
+    """API Key 访问控制中间件"""
 
     def __init__(self, app: ASGIApp) -> None:
+        """
+        初始化 API Key 访问控制中间件
+
+        :param app: 下游 ASGI 应用
+        :return:
+        """
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """
+        校验 API Key 的访问权限并记录使用日志
+
+        :param scope: ASGI 请求上下文
+        :param receive: 接收请求消息的函数
+        :param send: 发送响应消息的函数
+        :return:
+        """
         api_key: ApiKey | None = scope.pop('api_key', None)
         if api_key is None:
             await self.app(scope, receive, send)
@@ -78,50 +79,45 @@ class ApiKeyAccessMiddleware:
             (route.path.rstrip('/') for route in iter_mcp_routes(request.app) if route.matches(scope)[0] == Match.FULL),
             None,
         )
-        category = CATEGORY_INTERNAL_MCP if target or path.startswith('/mcp/') else CATEGORY_API
-        route_path = reason = None
-        tool_names: list[str] = []
-        status_code = 403
-        if category == CATEGORY_INTERNAL_MCP:
-            if method == 'POST':
-                try:
-                    tool_names, receive = await _read_mcp_request(request)
-                except errors.RequestError as exc:
-                    reason = exc.msg
-                    status_code = exc.code
-        elif api_key.scope_mode == 'custom' and any('{' in rule['path'] for rule in api_key.api_scope or []):
-            route_path = _resolve_api_template(request, path)
+        # 旧版 MCP 服务直接注册路由，使用路径中的服务名确定授权范围
+        if target is None and path.startswith('/mcp/'):
+            target = '/'.join(path.rstrip('/').split('/')[:3])
 
-        reason = reason or check_scope(
-            api_key.scope_mode,
-            api_key.api_scope,
-            api_key.mcp_scope,
-            category=category,
-            method=method,
-            path=path,
-            target=target,
-            route_path=route_path,
-            tool_names=tool_names,
-        )
+        tool_names: list[str] = []
+        app = self.app
+        try:
+            if target is not None and method == 'POST':
+                tool_names, receive = await _read_mcp_request(request)
+            check_scope(
+                api_key=api_key,
+                app=request.app,
+                method=method,
+                path=path,
+                target=target,
+                tool_names=tool_names,
+            )
+        except errors.BaseExceptionError as exc:
+            # 当前中间件位于 ExceptionMiddleware 外层，需显式调用应用的异常处理器
+            handler = request.app.exception_handlers[errors.BaseExceptionError]
+            app = await handler(request, exc)
+
+        status_code = 500
+        reason = None
 
         async def send_wrapper(message: Message) -> None:
+            """
+            记录响应状态码并转发 ASGI 消息
+
+            :param message: ASGI 响应消息
+            :return:
+            """
             nonlocal status_code
             if message['type'] == 'http.response.start':
                 status_code = message['status']
             await send(message)
 
         try:
-            if reason:
-                ctx.request_exception = RequestException(
-                    kind=RequestExceptionKind.authentication, code=status_code, msg=reason
-                )
-                response = MsgSpecJSONResponse(
-                    content={'code': status_code, 'msg': reason, 'data': None}, status_code=status_code
-                )
-                await response(scope, receive, send)
-                return
-            status_code = 500
-            await self.app(scope, receive, send_wrapper)
+            await app(scope, receive, send_wrapper)
         except Exception:
             status_code = 500
             reason = '服务内部错误'
@@ -129,7 +125,7 @@ class ApiKeyAccessMiddleware:
         finally:
             await record_api_key_usage(
                 api_key=api_key,
-                category=category,
+                category='internal_mcp' if target is not None else 'api',
                 method=method,
                 path=path,
                 tool_names=tool_names,

@@ -8,7 +8,12 @@ from backend.plugin.patching import replace_middleware
 
 
 def setup(app: FastAPI) -> None:
-    """在统一认证之后、业务处理之前检查 API Key 权限范围"""
+    """
+    注册 API Key 认证和访问控制中间件
+
+    :param app: FastAPI 应用
+    :return:
+    """
     replace_middleware(
         app,
         AuthenticationMiddleware,

@@ -21,7 +21,18 @@ class CRUDApiKeyLog(CRUDPlus[ApiKeyLog]):
         status: int | None,
         keyword: str | None,
     ) -> sa.Select:
-        """构建分页查询，用 OR 匹配名称、路径和工具名"""
+        """
+        获取 API Key 使用日志列表查询表达式
+
+        使用 OR 跨字段匹配关键字，其余筛选条件仍需同时满足
+
+        :param user_id: 所属用户 ID，None 表示不限用户
+        :param api_key_id: API Key ID
+        :param category: 调用类别
+        :param status: 调用结果
+        :param keyword: API Key 名称、请求路径或工具名称的搜索关键字
+        :return:
+        """
         filters: dict[str, Any] = {'deleted': 0}
         if user_id is not None:
             filters['user_id'] = user_id
@@ -43,7 +54,13 @@ class CRUDApiKeyLog(CRUDPlus[ApiKeyLog]):
         return stmt
 
     async def create(self, db: AsyncSession, obj: CreateApiKeyLogParam) -> ApiKeyLog:
-        """创建 API Key 使用日志"""
+        """
+        创建 API Key 使用日志
+
+        :param db: 数据库会话
+        :param obj: 创建 API Key 使用日志参数
+        :return:
+        """
         return await self.create_model(db, obj)
 
 

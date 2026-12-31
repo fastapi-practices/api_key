@@ -4,59 +4,81 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any
 
+from asyncpg.exceptions import StringDataRightTruncationError
 from fastapi import FastAPI
 from sqlalchemy.exc import DataError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.common.exception import errors
-from backend.common.pagination import paging_data
+from backend.common.pagination import PageData, paging_data
 from backend.core.conf import settings
 from backend.plugin.api_key.crud import api_key_dao
 from backend.plugin.api_key.crud.crud_api_key_log import api_key_log_dao
-from backend.plugin.api_key.model import ApiKey
 from backend.plugin.api_key.schema.api_key import (
+    ApiEndpointOption,
     CreateApiKeyDetail,
     CreateApiKeyParam,
+    GetApiKeyDetail,
+    GetApiKeyLogDetail,
+    GetApiKeyScopeOptions,
+    McpServerOption,
+    McpToolOption,
     UpdateApiKeyParam,
 )
+from backend.plugin.api_key.service.access_service import is_api_key_mutation
 from backend.plugin.api_key.utils.key_ops import generate_api_key, hash_api_key
-from backend.plugin.api_key.utils.scope import is_api_key_mutation, iter_mcp_routes
+from backend.plugin.api_key.utils.scope import iter_mcp_routes
 
 
 @contextmanager
-def _handle_data_error() -> Generator[None, None, None]:
-    """将数据库无法表示的输入（如超出 BIGINT 范围的 ID）转换为请求错误"""
+def _handle_input_overflow() -> Generator[None, None, None]:
+    """将字符串超长和整数参数溢出转换为请求错误"""
     try:
         yield
     except DataError as exc:
+        error = exc.driver_exception
+        if not isinstance(error, StringDataRightTruncationError) and not isinstance(error.__cause__, OverflowError):
+            raise
         raise errors.RequestError(msg='请求参数超出数据库字段允许的范围') from exc
 
 
-def _build_api_options(app: FastAPI) -> list[dict[str, str]]:
-    """列出可授权的业务接口，排除登录和密钥管理操作"""
+def _build_api_options(app: FastAPI) -> list[ApiEndpointOption]:
+    """
+    获取可授权的 API 接口列表
+
+    :param app: FastAPI 应用
+    :return:
+    """
     v1 = settings.FASTAPI_API_V1_PATH.rstrip('/')
-    apis: list[dict[str, str]] = []
+    apis: list[ApiEndpointOption] = []
     for path, item in (app.openapi().get('paths') or {}).items():
         if not path.startswith(f'{v1}/') or path.startswith(f'{v1}/auth/'):
             continue
         for method, operation in item.items():
-            if is_api_key_mutation(method.upper(), path):
+            if is_api_key_mutation(method=method.upper(), path=path):
                 continue
             if method.lower() not in ('get', 'post', 'put', 'patch', 'delete', 'head', 'options') or not isinstance(
                 operation, dict
             ):
                 continue
-            apis.append({
-                'method': method.upper(),
-                'path': path,
-                'tag': (operation.get('tags') or ['未分组'])[0],
-                'summary': operation.get('summary') or '',
-            })
-    return sorted(apis, key=operator.itemgetter('tag', 'path', 'method'))
+            apis.append(
+                ApiEndpointOption(
+                    method=method.upper(),
+                    path=path,
+                    tag=(operation.get('tags') or ['未分组'])[0],
+                    summary=operation.get('summary') or '',
+                )
+            )
+    return sorted(apis, key=operator.attrgetter('tag', 'path', 'method'))
 
 
 def _find_fastmcp(asgi_app: Any) -> Any:
-    """沿 ASGI 中间件包装链查找 FastMCP 实例（不依赖任何具体业务插件模块）"""
+    """
+    从 ASGI 应用及其中间件中查找 FastMCP 实例
+
+    :param asgi_app: MCP 路由对应的 ASGI 应用
+    :return:
+    """
     current = asgi_app
     seen: set[int] = set()
     while current is not None and id(current) not in seen:
@@ -71,22 +93,30 @@ def _find_fastmcp(asgi_app: Any) -> Any:
     return None
 
 
-async def _build_internal_mcp_options(app: FastAPI) -> list[dict[str, Any]]:
-    """从挂载的 MCP 服务发现工具，无法读取清单时允许手动配置"""
-    result: list[dict[str, Any]] = []
+async def _build_internal_mcp_options(app: FastAPI) -> list[McpServerOption]:
+    """
+    获取内部 MCP 服务及其工具列表
+
+    :param app: FastAPI 应用
+    :return:
+    """
+    result: list[McpServerOption] = []
     for route in sorted(iter_mcp_routes(app), key=operator.attrgetter('path')):
         target = route.path.rstrip('/')
         server = _find_fastmcp(route.app)
         label = getattr(server, 'name', '') or route.name or target
-        tools: list[dict[str, str]] = []
+        tools: list[McpToolOption] = []
         if server is not None:
             try:
                 raw_tools = await server.list_tools()
-                tools = [{'name': t.name, 'description': getattr(t, 'description', '') or ''} for t in raw_tools]
-                tools.sort(key=operator.itemgetter('name'))
+                tools = [
+                    McpToolOption(name=tool.name, description=getattr(tool, 'description', None) or '')
+                    for tool in raw_tools
+                ]
+                tools.sort(key=operator.attrgetter('name'))
             except Exception:
                 tools = []
-        result.append({'target': target, 'label': label, 'endpoint': route.path, 'enabled': True, 'tools': tools})
+        result.append(McpServerOption(target=target, label=label, endpoint=route.path, tools=tools))
     return result
 
 
@@ -94,21 +124,21 @@ class ApiKeyService:
     """API Key 服务类"""
 
     @staticmethod
-    async def get(*, db: AsyncSession, user_id: int, is_superuser: bool, pk: int) -> ApiKey:
+    async def get(*, db: AsyncSession, user_id: int, is_superuser: bool, pk: int) -> GetApiKeyDetail:
         """
-        获取 API Key
+        获取 API Key 详情
 
         :param db: 数据库会话
-        :param user_id: 用户 ID
-        :param is_superuser: 用户超级管理员权限
+        :param user_id: 当前用户 ID
+        :param is_superuser: 当前用户是否为超级管理员
         :param pk: API Key ID
         :return:
         """
-        with _handle_data_error():
+        with _handle_input_overflow():
             api_key = await api_key_dao.get(db, pk, None if is_superuser else user_id)
         if not api_key:
             raise errors.NotFoundError(msg='API Key 不存在')
-        return api_key
+        return GetApiKeyDetail.model_validate(api_key)
 
     @staticmethod
     async def get_list(
@@ -118,20 +148,21 @@ class ApiKeyService:
         is_superuser: bool,
         name: str | None = None,
         status: int | None = None,
-    ) -> dict[str, Any]:
+    ) -> PageData[GetApiKeyDetail]:
         """
         获取 API Key 分页列表
 
         :param db: 数据库会话
-        :param user_id: 用户 ID
-        :param is_superuser: 用户超级管理员权限
+        :param user_id: 当前用户 ID
+        :param is_superuser: 当前用户是否为超级管理员
         :param name: API Key 名称
-        :param status: 状态
+        :param status: API Key 状态
         :return:
         """
         stmt = await api_key_dao.get_select(None if is_superuser else user_id, name, status)
-        with _handle_data_error():
-            return await paging_data(db, stmt)
+        with _handle_input_overflow():
+            page_data = await paging_data(db, stmt)
+        return PageData[GetApiKeyDetail].model_validate(page_data)
 
     @staticmethod
     async def create(*, db: AsyncSession, user_id: int, obj: CreateApiKeyParam) -> CreateApiKeyDetail:
@@ -139,13 +170,13 @@ class ApiKeyService:
         创建 API Key
 
         :param db: 数据库会话
-        :param user_id: 用户 ID
+        :param user_id: 所属用户 ID
         :param obj: 创建 API Key 参数
         :return:
         """
         token = generate_api_key()
         masked = f'{token[:8]}********{token[-4:]}'
-        with _handle_data_error():
+        with _handle_input_overflow():
             api_key = await api_key_dao.create(db, user_id, hash_api_key(token), masked, obj)
         return CreateApiKeyDetail.model_validate(api_key).model_copy(update={'key': token})
 
@@ -155,13 +186,13 @@ class ApiKeyService:
         更新 API Key
 
         :param db: 数据库会话
-        :param user_id: 用户 ID
-        :param is_superuser: 用户超级管理员权限
+        :param user_id: 当前用户 ID
+        :param is_superuser: 当前用户是否为超级管理员
         :param pk: API Key ID
         :param obj: 更新 API Key 参数
         :return:
         """
-        with _handle_data_error():
+        with _handle_input_overflow():
             count = await api_key_dao.update(db, pk, None if is_superuser else user_id, obj)
         if not count:
             raise errors.NotFoundError(msg='API Key 不存在')
@@ -173,12 +204,12 @@ class ApiKeyService:
         切换 API Key 状态
 
         :param db: 数据库会话
-        :param user_id: 用户 ID
-        :param is_superuser: 用户超级管理员权限
+        :param user_id: 当前用户 ID
+        :param is_superuser: 当前用户是否为超级管理员
         :param pk: API Key ID
         :return:
         """
-        with _handle_data_error():
+        with _handle_input_overflow():
             count = await api_key_dao.toggle_status(db, pk, None if is_superuser else user_id)
         if not count:
             raise errors.NotFoundError(msg='API Key 不存在')
@@ -194,8 +225,19 @@ class ApiKeyService:
         category: str | None = None,
         status: int | None = None,
         keyword: str | None = None,
-    ) -> dict[str, Any]:
-        """分页获取 API Key 使用日志"""
+    ) -> PageData[GetApiKeyLogDetail]:
+        """
+        获取 API Key 使用日志分页列表
+
+        :param db: 数据库会话
+        :param user_id: 当前用户 ID
+        :param is_superuser: 当前用户是否为超级管理员
+        :param api_key_id: API Key ID
+        :param category: 调用类别
+        :param status: 调用结果
+        :param keyword: API Key 名称、请求路径或工具名称的搜索关键字
+        :return:
+        """
         stmt = await api_key_log_dao.get_select(
             user_id=None if is_superuser else user_id,
             api_key_id=api_key_id,
@@ -203,16 +245,19 @@ class ApiKeyService:
             status=status,
             keyword=keyword,
         )
-        with _handle_data_error():
-            return await paging_data(db, stmt)
+        with _handle_input_overflow():
+            page_data = await paging_data(db, stmt)
+        return PageData[GetApiKeyLogDetail].model_validate(page_data)
 
     @staticmethod
-    async def get_scope_options(*, app: FastAPI) -> dict[str, Any]:
-        """返回权限范围可选项：OpenAPI 接口目录与自动发现的 MCP 服务（含工具清单）"""
-        return {
-            'apis': _build_api_options(app),
-            'internal_mcps': await _build_internal_mcp_options(app),
-        }
+    async def get_scope_options(*, app: FastAPI) -> GetApiKeyScopeOptions:
+        """
+        获取 API Key 权限范围可选项
+
+        :param app: FastAPI 应用
+        :return:
+        """
+        return GetApiKeyScopeOptions(apis=_build_api_options(app), internal_mcps=await _build_internal_mcp_options(app))
 
     @staticmethod
     async def delete(*, db: AsyncSession, user_id: int, is_superuser: bool, pks: list[int]) -> int:
@@ -220,13 +265,13 @@ class ApiKeyService:
         批量删除 API Key
 
         :param db: 数据库会话
-        :param user_id: 用户 ID
-        :param is_superuser: 用户超级管理员权限
+        :param user_id: 当前用户 ID
+        :param is_superuser: 当前用户是否为超级管理员
         :param pks: API Key ID 列表
         :return:
         """
         ids = list(dict.fromkeys(pks))
-        with _handle_data_error():
+        with _handle_input_overflow():
             count = await api_key_dao.delete(db, ids, None if is_superuser else user_id)
         if count != len(ids):
             raise errors.NotFoundError(msg='API Key 不存在')
