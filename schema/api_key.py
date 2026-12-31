@@ -1,18 +1,12 @@
 from datetime import datetime
-from typing import Annotated, Literal
+from typing import Literal
 
-from pydantic import ConfigDict, Field, PlainSerializer, field_validator
+from pydantic import ConfigDict, Field, field_serializer, field_validator
 
 from backend.common.enums import PrimaryKeyType, StatusType
 from backend.common.schema import SchemaBase
 from backend.core.conf import settings
 from backend.utils.timezone import timezone
-
-# 雪花 ID 在 JSON 中以字符串返回，避免前端丢失整数精度
-if PrimaryKeyType.snowflake == settings.DATABASE_PK_MODE:
-    RelatedId = Annotated[int, PlainSerializer(str, return_type=str, when_used='json')]
-else:
-    RelatedId = int
 
 
 class ApiKeyQueryParam(SchemaBase):
@@ -94,12 +88,15 @@ class GetApiKeyDetail(ApiKeySchemaBase):
     model_config = ConfigDict(from_attributes=True)
 
     id: int = Field(description='API Key ID')
-    user_id: RelatedId = Field(description='用户 ID')
+    user_id: int = Field(description='用户 ID')
     key: str = Field(description='脱敏 API Key')
     last_used_time: datetime | None = Field(description='最近使用时间')
     call_count: int = Field(description='累计调用次数')
     created_time: datetime = Field(description='创建时间')
     updated_time: datetime | None = Field(description='更新时间')
+
+    if PrimaryKeyType.snowflake == settings.DATABASE_PK_MODE:
+        serialize_user_id = field_serializer('user_id', when_used='json', return_type=str)(SchemaBase.serialize_id)
 
 
 class CreateApiKeyDetail(GetApiKeyDetail):
@@ -111,9 +108,9 @@ class CreateApiKeyDetail(GetApiKeyDetail):
 class CreateApiKeyLogParam(SchemaBase):
     """创建 API Key 使用日志参数"""
 
-    api_key_id: RelatedId = Field(description='API Key ID')
+    api_key_id: int = Field(description='API Key ID')
     key_name: str = Field(description='API Key 名称快照')
-    user_id: RelatedId = Field(description='归属用户 ID')
+    user_id: int = Field(description='归属用户 ID')
     method: str = Field(description='HTTP 方法')
     path: str = Field(description='请求路径')
     status_code: int = Field(description='响应状态码')
@@ -131,6 +128,11 @@ class GetApiKeyLogDetail(CreateApiKeyLogParam):
 
     id: int = Field(description='日志 ID')
     created_time: datetime = Field(description='请求时间')
+
+    if PrimaryKeyType.snowflake == settings.DATABASE_PK_MODE:
+        serialize_ids = field_serializer('api_key_id', 'user_id', when_used='json', return_type=str)(
+            SchemaBase.serialize_id
+        )
 
 
 class ApiEndpointOption(SchemaBase):

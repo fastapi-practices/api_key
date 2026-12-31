@@ -13,19 +13,6 @@ from backend.plugin.api_key.schema.api_key import CreateApiKeyParam, UpdateApiKe
 from backend.utils.timezone import timezone
 
 
-def _get_visibility_filters(user_id: int | None) -> dict[str, Any]:
-    """
-    获取 API Key 的数据权限和逻辑删除筛选条件
-
-    :param user_id: 所属用户 ID，None 表示不限用户
-    :return:
-    """
-    filters: dict[str, Any] = {'deleted': 0}
-    if user_id is not None:
-        filters['user_id'] = user_id
-    return filters
-
-
 class CRUDApiKey(CRUDPlus[ApiKey]):
     """API Key 数据库操作类"""
 
@@ -38,7 +25,8 @@ class CRUDApiKey(CRUDPlus[ApiKey]):
         :param user_id: 所属用户 ID，None 表示不限用户
         :return:
         """
-        return await self.select_model(db, pk, **_get_visibility_filters(user_id))
+        filters: dict[str, Any] = {'user_id': user_id} if user_id is not None else {}
+        return await self.select_model(db, pk, deleted=0, **filters)
 
     async def get_by_key_hash(self, db: AsyncSession, key_hash: str) -> ApiKey | None:
         """
@@ -62,7 +50,9 @@ class CRUDApiKey(CRUDPlus[ApiKey]):
         :param status: API Key 状态
         :return:
         """
-        filters = _get_visibility_filters(user_id)
+        filters: dict[str, Any] = {'deleted': 0}
+        if user_id is not None:
+            filters['user_id'] = user_id
         if name:
             filters['name__like'] = f'%{name}%'
         if status is not None:
@@ -92,9 +82,8 @@ class CRUDApiKey(CRUDPlus[ApiKey]):
         :param obj: 更新 API Key 参数
         :return:
         """
-        return await self.update_model_by_column(
-            db, obj, allow_multiple=True, id=pk, **_get_visibility_filters(user_id)
-        )
+        filters: dict[str, Any] = {'user_id': user_id} if user_id is not None else {}
+        return await self.update_model_by_column(db, obj, allow_multiple=True, id=pk, deleted=0, **filters)
 
     async def toggle_status(self, db: AsyncSession, pk: int, user_id: int | None) -> int:
         """
@@ -105,8 +94,9 @@ class CRUDApiKey(CRUDPlus[ApiKey]):
         :param user_id: 所属用户 ID，None 表示不限用户
         :return:
         """
+        filters: dict[str, Any] = {'user_id': user_id} if user_id is not None else {}
         return await self.update_model_by_column(
-            db, {'status': 1 - self.model.status}, allow_multiple=True, id=pk, **_get_visibility_filters(user_id)
+            db, {'status': 1 - self.model.status}, allow_multiple=True, id=pk, deleted=0, **filters
         )
 
     async def record_usage(self, db: AsyncSession, pk: int) -> int:
@@ -136,7 +126,7 @@ class CRUDApiKey(CRUDPlus[ApiKey]):
         """
         if not pks:
             return 0
-        filters = _get_visibility_filters(user_id)
+        filters: dict[str, Any] = {'user_id': user_id} if user_id is not None else {}
         deleted_time = timezone.now()
         count = 0
         for batch in batched(pks, 100):
@@ -149,6 +139,7 @@ class CRUDApiKey(CRUDPlus[ApiKey]):
                 deleted_at_column='deleted_time',
                 deleted_at_factory=deleted_time,
                 id__in=list(batch),
+                deleted=0,
                 **filters,
             )
         return count
