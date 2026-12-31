@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Any
 
 import sqlalchemy as sa
 
@@ -25,3 +26,10 @@ class ApiKey(Base):
         sa.DateTime(timezone=True), default=None, comment='过期时间（空表示永不过期）'
     )
     remark: Mapped[str | None] = mapped_column(sa.Text, default=None, comment='备注')
+    scope_mode: Mapped[str] = mapped_column(sa.String(16), default='all', comment='范围模式（all全部 custom自定义）')
+    api_scope: Mapped[list[dict[str, Any]] | None] = mapped_column(sa.JSON(), default=None, comment='API 权限范围规则')
+    mcp_scope: Mapped[list[dict[str, Any]] | None] = mapped_column(sa.JSON(), default=None, comment='MCP 权限范围规则')
+    last_used_time: Mapped[datetime | None] = mapped_column(
+        sa.DateTime(timezone=True), default=None, comment='最近使用时间'
+    )
+    call_count: Mapped[int] = mapped_column(sa.BigInteger, default=0, server_default='0', comment='累计调用次数')
