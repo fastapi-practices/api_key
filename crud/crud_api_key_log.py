@@ -17,7 +17,6 @@ class CRUDApiKeyLog(CRUDPlus[ApiKeyLog]):
         *,
         user_id: int | None,
         api_key_id: int | None,
-        category: str | None,
         status: int | None,
         keyword: str | None,
     ) -> sa.Select:
@@ -28,9 +27,8 @@ class CRUDApiKeyLog(CRUDPlus[ApiKeyLog]):
 
         :param user_id: 所属用户 ID，None 表示不限用户
         :param api_key_id: API Key ID
-        :param category: 调用类别
         :param status: 调用结果
-        :param keyword: API Key 名称、请求路径或工具名称的搜索关键字
+        :param keyword: API Key 名称或请求路径的搜索关键字
         :return:
         """
         filters: dict[str, Any] = {'deleted': 0}
@@ -38,8 +36,6 @@ class CRUDApiKeyLog(CRUDPlus[ApiKeyLog]):
             filters['user_id'] = user_id
         if api_key_id is not None:
             filters['api_key_id'] = api_key_id
-        if category:
-            filters['category'] = category
         if status is not None:
             filters['status'] = status
         stmt = await self.select_order('id', 'desc', **filters)
@@ -48,7 +44,6 @@ class CRUDApiKeyLog(CRUDPlus[ApiKeyLog]):
                 sa.or_(
                     self.model.key_name.icontains(keyword, autoescape=True),
                     self.model.path.icontains(keyword, autoescape=True),
-                    self.model.tool_name.icontains(keyword, autoescape=True),
                 )
             )
         return stmt

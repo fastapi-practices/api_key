@@ -1,28 +1,5 @@
-import json
-
-from collections.abc import Iterator
-
 from fastapi import FastAPI
 from fastapi.routing import iter_route_contexts
-from starlette.routing import Mount, Route
-
-
-def iter_mcp_routes(app: FastAPI) -> Iterator[Mount | Route]:
-    """
-    按注册顺序遍历挂载或直接注册的 MCP 服务路由
-
-    :param app: FastAPI 应用
-    :return:
-    """
-    for route in app.routes:
-        if isinstance(route, Mount):
-            if route.path == '/mcp' or route.path.startswith('/mcp/'):
-                yield route
-        elif isinstance(route, Route):
-            # 同一 MCP 服务还可能注册 OAuth 路由，仅匹配服务的传输路径
-            state = getattr(route.app, 'state', None)
-            if getattr(state, 'fastmcp_server', None) is not None and route.path == getattr(state, 'path', None):
-                yield route
 
 
 def resolve_api_template(app: FastAPI, method: str, path: str) -> str | None:
@@ -69,28 +46,3 @@ def match_path_pattern(pattern: str, path: str, *, route_path: str | None = None
         if segment != value:
             return False
     return True
-
-
-def extract_tool_names(body: bytes) -> list[str]:
-    """
-    提取单条或批量 MCP 请求中的工具名称
-
-    :param body: JSON-RPC 请求体
-    :return:
-    """
-    payload = json.loads(body)
-    items = payload if isinstance(payload, list) else [payload]
-    if not items:
-        raise ValueError('MCP 请求不能为空')
-    names: dict[str, None] = {}
-    for item in items:
-        if not isinstance(item, dict):
-            raise TypeError('MCP 消息格式错误')
-        if item.get('method') != 'tools/call':
-            continue
-        params = item.get('params')
-        name = params.get('name') if isinstance(params, dict) else None
-        if not isinstance(name, str) or not name:
-            raise ValueError('MCP 工具名无效')
-        names[name] = None
-    return list(names)

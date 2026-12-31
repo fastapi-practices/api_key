@@ -2,7 +2,6 @@ import operator
 
 from collections.abc import Generator
 from contextlib import contextmanager
-from typing import Any
 
 from asyncpg.exceptions import StringDataRightTruncationError
 from fastapi import FastAPI
@@ -21,13 +20,10 @@ from backend.plugin.api_key.schema.api_key import (
     GetApiKeyDetail,
     GetApiKeyLogDetail,
     GetApiKeyScopeOptions,
-    McpServerOption,
-    McpToolOption,
     UpdateApiKeyParam,
 )
 from backend.plugin.api_key.service.access_service import is_api_key_mutation
 from backend.plugin.api_key.utils.key_ops import generate_api_key, hash_api_key
-from backend.plugin.api_key.utils.scope import iter_mcp_routes
 
 
 @contextmanager
@@ -40,84 +36,6 @@ def _handle_input_overflow() -> Generator[None, None, None]:
         if not isinstance(error, StringDataRightTruncationError) and not isinstance(error.__cause__, OverflowError):
             raise
         raise errors.RequestError(msg='请求参数超出数据库字段允许的范围') from exc
-
-
-def _build_api_options(app: FastAPI) -> list[ApiEndpointOption]:
-    """
-    获取可授权的 API 接口列表
-
-    :param app: FastAPI 应用
-    :return:
-    """
-    v1 = settings.FASTAPI_API_V1_PATH.rstrip('/')
-    apis: list[ApiEndpointOption] = []
-    for path, item in (app.openapi().get('paths') or {}).items():
-        if not path.startswith(f'{v1}/') or path.startswith(f'{v1}/auth/'):
-            continue
-        for method, operation in item.items():
-            if is_api_key_mutation(method=method.upper(), path=path):
-                continue
-            if method.lower() not in ('get', 'post', 'put', 'patch', 'delete', 'head', 'options') or not isinstance(
-                operation, dict
-            ):
-                continue
-            apis.append(
-                ApiEndpointOption(
-                    method=method.upper(),
-                    path=path,
-                    tag=(operation.get('tags') or ['未分组'])[0],
-                    summary=operation.get('summary') or '',
-                )
-            )
-    return sorted(apis, key=operator.attrgetter('tag', 'path', 'method'))
-
-
-def _find_fastmcp(asgi_app: Any) -> Any:
-    """
-    从 ASGI 应用及其中间件中查找 FastMCP 实例
-
-    :param asgi_app: MCP 路由对应的 ASGI 应用
-    :return:
-    """
-    current = asgi_app
-    seen: set[int] = set()
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        state = getattr(current, 'state', None)
-        server = getattr(state, 'fastmcp_server', None) if state is not None else None
-        if server is not None and hasattr(server, 'list_tools'):
-            return server
-        if hasattr(current, 'list_tools') and hasattr(current, 'http_app'):
-            return current
-        current = getattr(current, 'app', None)
-    return None
-
-
-async def _build_internal_mcp_options(app: FastAPI) -> list[McpServerOption]:
-    """
-    获取内部 MCP 服务及其工具列表
-
-    :param app: FastAPI 应用
-    :return:
-    """
-    result: list[McpServerOption] = []
-    for route in sorted(iter_mcp_routes(app), key=operator.attrgetter('path')):
-        target = route.path.rstrip('/')
-        server = _find_fastmcp(route.app)
-        label = getattr(server, 'name', '') or route.name or target
-        tools: list[McpToolOption] = []
-        if server is not None:
-            try:
-                raw_tools = await server.list_tools()
-                tools = [
-                    McpToolOption(name=tool.name, description=getattr(tool, 'description', None) or '')
-                    for tool in raw_tools
-                ]
-                tools.sort(key=operator.attrgetter('name'))
-            except Exception:
-                tools = []
-        result.append(McpServerOption(target=target, label=label, endpoint=route.path, tools=tools))
-    return result
 
 
 class ApiKeyService:
@@ -222,7 +140,6 @@ class ApiKeyService:
         user_id: int,
         is_superuser: bool,
         api_key_id: int | None = None,
-        category: str | None = None,
         status: int | None = None,
         keyword: str | None = None,
     ) -> PageData[GetApiKeyLogDetail]:
@@ -233,15 +150,13 @@ class ApiKeyService:
         :param user_id: 当前用户 ID
         :param is_superuser: 当前用户是否为超级管理员
         :param api_key_id: API Key ID
-        :param category: 调用类别
         :param status: 调用结果
-        :param keyword: API Key 名称、请求路径或工具名称的搜索关键字
+        :param keyword: API Key 名称或请求路径的搜索关键字
         :return:
         """
         stmt = await api_key_log_dao.get_select(
             user_id=None if is_superuser else user_id,
             api_key_id=api_key_id,
-            category=category,
             status=status,
             keyword=keyword,
         )
@@ -257,7 +172,27 @@ class ApiKeyService:
         :param app: FastAPI 应用
         :return:
         """
-        return GetApiKeyScopeOptions(apis=_build_api_options(app), internal_mcps=await _build_internal_mcp_options(app))
+        prefix = settings.FASTAPI_API_V1_PATH.rstrip('/')
+        apis: list[ApiEndpointOption] = []
+        for path, item in app.openapi().get('paths', {}).items():
+            if not path.startswith(f'{prefix}/') or path.startswith(f'{prefix}/auth/'):
+                continue
+            for method, operation in item.items():
+                method = method.upper()
+                if method not in {'GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'}:
+                    continue
+                if not isinstance(operation, dict) or is_api_key_mutation(method=method, path=path):
+                    continue
+                apis.append(
+                    ApiEndpointOption(
+                        method=method,
+                        path=path,
+                        tag=(operation.get('tags') or ['未分组'])[0],
+                        summary=operation.get('summary') or '',
+                    )
+                )
+        apis.sort(key=operator.attrgetter('tag', 'path', 'method'))
+        return GetApiKeyScopeOptions(apis=apis)
 
     @staticmethod
     async def delete(*, db: AsyncSession, user_id: int, is_superuser: bool, pks: list[int]) -> int:

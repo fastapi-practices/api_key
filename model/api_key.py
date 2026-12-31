@@ -32,7 +32,6 @@ class ApiKey(Base):
         sa.String(16), default='all', server_default='all', comment='范围模式（all全部 custom自定义）'
     )
     api_scope: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB, default=None, comment='API 权限范围规则')
-    mcp_scope: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB, default=None, comment='MCP 权限范围规则')
     last_used_time: Mapped[datetime | None] = mapped_column(
         sa.DateTime(timezone=True), default=None, comment='最近使用时间'
     )

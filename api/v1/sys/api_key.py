@@ -46,7 +46,6 @@ async def get_api_key_logs_paginated(
         user_id=request.user.id,
         is_superuser=request.user.is_superuser,
         api_key_id=query.api_key_id,
-        category=query.category,
         status=query.status,
         keyword=query.keyword,
     )
