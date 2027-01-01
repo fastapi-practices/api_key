@@ -1,17 +1,17 @@
 [plugin]
-summary = 'API Key'
-version = '0.0.6'
+summary = "API Key"
+version = "0.1.0"
 fba_version = ">=2.0.0,<3.0.0"
-description = '用户自定义 API Key 管理，支持生成、管理和使用 API Key 进行接口认证'
-author = 'wu-clan'
-tags = ['auth']
+description = "API Key 认证与管理，支持接口白名单、使用日志与调用统计"
+author = "wu-clan"
+tags = ["auth"]
 
 [app]
-extend = 'admin'
+extend = "admin"
 
 [api.api_key]
-prefix = '/api-keys'
-tags = '系统 API Key'
+prefix = "/api-keys"
+tags = "系统 API Key"
 
 [settings]
-API_KEY_GENERATE_PREFIX = 'fba-'
+API_KEY_GENERATE_PREFIX = "fba-"
